@@ -1,15 +1,17 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File, Form
+from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+from pydantic import BaseModel, Field
+from typing import List, Optional
 import uuid
 from datetime import datetime, timezone
-
+import base64
+import asyncio
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -19,52 +21,542 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
+# Create the main app
 app = FastAPI()
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
 
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
+# =====================
+# PYDANTIC MODELS
+# =====================
+
+class TryOnRequest(BaseModel):
+    user_image: str  # base64 encoded image
+    prompt: str
+    occasion: Optional[str] = None
+    style_preferences: Optional[str] = None
+
+class TryOnResponse(BaseModel):
+    id: str
+    generated_image: str  # base64 encoded image
+    prompt_used: str
+    created_at: str
+
+class GarmentTryOnRequest(BaseModel):
+    user_image: str  # base64 encoded user image
+    garment_image: str  # base64 encoded garment image
+    prompt: str
+    garment_type: Optional[str] = "clothing"
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+class StylistChatRequest(BaseModel):
+    messages: List[ChatMessage]
+    user_context: Optional[str] = None
+    occasion: Optional[str] = None
+    weather: Optional[str] = None
+    location: Optional[str] = None
+
+class StylistChatResponse(BaseModel):
+    response: str
+    suggestions: Optional[List[str]] = None
+
+class WardrobeItem(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    name: str
+    category: str  # top, bottom, dress, shoes, accessory
+    image: str  # base64 encoded
+    color: Optional[str] = None
+    tags: Optional[List[str]] = []
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class WardrobeItemCreate(BaseModel):
+    name: str
+    category: str
+    image: str
+    color: Optional[str] = None
+    tags: Optional[List[str]] = []
 
-# Add your routes to the router instead of directly to app
+class StealLookRequest(BaseModel):
+    celebrity_image: str  # base64 encoded
+    user_image: str  # base64 encoded
+    budget: Optional[str] = None
+    style_focus: Optional[str] = None
+
+class ProductSearchRequest(BaseModel):
+    image: str  # base64 encoded of generated outfit
+    category: Optional[str] = None
+
+class ProductResult(BaseModel):
+    name: str
+    description: str
+    estimated_price: str
+    style_match: str
+    shopping_tip: str
+
+# =====================
+# UTILITY FUNCTIONS
+# =====================
+
+async def generate_image_with_gemini(prompt: str, reference_images: List[str] = None) -> str:
+    """Generate or edit images using Google Nano Banana (Gemini)"""
+    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+    
+    api_key = os.getenv("EMERGENT_LLM_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="API key not configured")
+    
+    session_id = str(uuid.uuid4())
+    chat = LlmChat(
+        api_key=api_key, 
+        session_id=session_id, 
+        system_message="You are an expert fashion stylist and virtual try-on assistant. Generate photorealistic fashion images based on the provided instructions."
+    )
+    chat.with_model("gemini", "gemini-2.5-flash-image-preview").with_params(modalities=["image", "text"])
+    
+    if reference_images and len(reference_images) > 0:
+        # Image editing mode with reference images
+        image_contents = [ImageContent(img) for img in reference_images]
+        msg = UserMessage(text=prompt, file_contents=image_contents)
+    else:
+        # Text-to-image generation mode
+        msg = UserMessage(text=prompt)
+    
+    try:
+        text, images = await chat.send_message_multimodal_response(msg)
+        
+        if images and len(images) > 0:
+            # Return the first generated image as base64
+            return images[0]['data']
+        else:
+            raise HTTPException(status_code=500, detail="No image generated")
+    except Exception as e:
+        logger.error(f"Error generating image: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Image generation failed: {str(e)}")
+
+async def chat_with_stylist(messages: List[dict], context: str = "") -> str:
+    """Chat with AI stylist using Gemini"""
+    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    
+    api_key = os.getenv("EMERGENT_LLM_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="API key not configured")
+    
+    session_id = str(uuid.uuid4())
+    system_message = f"""You are StyleGenie, a professional fashion stylist and personal shopping assistant. 
+You help users with:
+- Outfit recommendations for any occasion
+- Color coordination and style matching
+- Accessory suggestions
+- Budget-friendly shopping tips
+- Weather and location-appropriate styling
+- Wardrobe organization and capsule wardrobe creation
+
+Be friendly, enthusiastic about fashion, and provide specific, actionable advice.
+{f'Additional context: {context}' if context else ''}"""
+
+    chat = LlmChat(
+        api_key=api_key,
+        session_id=session_id,
+        system_message=system_message
+    )
+    chat.with_model("gemini", "gemini-2.5-flash")
+    
+    try:
+        # Build conversation from messages
+        conversation_text = "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
+        msg = UserMessage(text=conversation_text)
+        
+        response = await chat.send_message(msg)
+        return response
+    except Exception as e:
+        logger.error(f"Error in stylist chat: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+
+async def analyze_image_for_products(image_base64: str, category: str = None) -> List[dict]:
+    """Analyze an outfit image and suggest similar products"""
+    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+    
+    api_key = os.getenv("EMERGENT_LLM_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="API key not configured")
+    
+    session_id = str(uuid.uuid4())
+    chat = LlmChat(
+        api_key=api_key,
+        session_id=session_id,
+        system_message="You are a fashion product analyst. Analyze outfit images and provide detailed product recommendations with estimated prices."
+    )
+    chat.with_model("gemini", "gemini-2.5-flash")
+    
+    prompt = f"""Analyze this outfit image and identify all the fashion items visible.
+For each item, provide:
+1. Item name and description
+2. Estimated price range (budget, mid-range, luxury)
+3. Style characteristics
+4. Shopping tips for finding similar items
+
+{f'Focus on: {category}' if category else 'Identify all visible fashion items.'}
+
+Format your response as a structured list."""
+
+    try:
+        msg = UserMessage(text=prompt, file_contents=[ImageContent(image_base64)])
+        response = await chat.send_message(msg)
+        
+        # Parse the response into product suggestions
+        products = [
+            {
+                "name": "Analyzed Fashion Item",
+                "description": response[:500] if len(response) > 500 else response,
+                "estimated_price": "Varies by brand",
+                "style_match": "High",
+                "shopping_tip": "Look for similar styles at major retailers"
+            }
+        ]
+        return products
+    except Exception as e:
+        logger.error(f"Error analyzing image: {str(e)}")
+        return []
+
+# =====================
+# API ENDPOINTS
+# =====================
+
 @api_router.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "StyleGenie Fashion Assistant API"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+@api_router.get("/health")
+async def health_check():
+    return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
+# --- TRY-ON ENDPOINTS ---
+
+@api_router.post("/tryon/generate", response_model=TryOnResponse)
+async def generate_tryon(request: TryOnRequest):
+    """Generate an outfit try-on based on user image and occasion"""
+    logger.info(f"Generating try-on for occasion: {request.occasion}")
     
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
+    prompt = f"""Create a photorealistic fashion image showing the person in this photo wearing a stylish outfit.
     
-    return status_checks
+Occasion: {request.occasion or 'casual outing'}
+Style preferences: {request.style_preferences or 'modern and trendy'}
+
+The outfit should be:
+- Appropriate for the occasion
+- Flattering and well-fitted
+- Stylish and fashion-forward
+- Including appropriate accessories
+
+User's specific request: {request.prompt}
+
+Keep the person's face, body shape, and skin tone exactly the same. Only change the clothing and accessories."""
+
+    try:
+        generated_image = await generate_image_with_gemini(prompt, [request.user_image])
+        
+        # Save to database
+        tryon_id = str(uuid.uuid4())
+        tryon_doc = {
+            "id": tryon_id,
+            "user_image": request.user_image[:100] + "...",  # Store reference only
+            "generated_image": generated_image,
+            "prompt": request.prompt,
+            "occasion": request.occasion,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.tryons.insert_one(tryon_doc)
+        
+        return TryOnResponse(
+            id=tryon_id,
+            generated_image=f"data:image/png;base64,{generated_image}",
+            prompt_used=prompt[:200],
+            created_at=tryon_doc["created_at"]
+        )
+    except Exception as e:
+        logger.error(f"Try-on generation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/tryon/garment", response_model=TryOnResponse)
+async def try_on_garment(request: GarmentTryOnRequest):
+    """Try on a specific garment from user's gallery"""
+    logger.info(f"Trying on garment type: {request.garment_type}")
+    
+    prompt = f"""Place the clothing item from the second image onto the person in the first image.
+    
+The garment type is: {request.garment_type}
+User's request: {request.prompt}
+
+Requirements:
+- Keep the person's face, body proportions, and pose exactly the same
+- Make the garment fit naturally on the person's body
+- Maintain realistic shadows and lighting
+- The result should look like a professional fashion photo"""
+
+    try:
+        generated_image = await generate_image_with_gemini(prompt, [request.user_image, request.garment_image])
+        
+        tryon_id = str(uuid.uuid4())
+        tryon_doc = {
+            "id": tryon_id,
+            "type": "garment_tryon",
+            "generated_image": generated_image,
+            "garment_type": request.garment_type,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.tryons.insert_one(tryon_doc)
+        
+        return TryOnResponse(
+            id=tryon_id,
+            generated_image=f"data:image/png;base64,{generated_image}",
+            prompt_used=prompt[:200],
+            created_at=tryon_doc["created_at"]
+        )
+    except Exception as e:
+        logger.error(f"Garment try-on failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/tryon/edit")
+async def edit_outfit_piece(
+    user_image: str = Form(...),
+    edit_type: str = Form(...),  # "replace_top", "replace_bottom", "add_accessory"
+    prompt: str = Form(...)
+):
+    """Edit a specific piece of the outfit"""
+    logger.info(f"Editing outfit: {edit_type}")
+    
+    edit_prompts = {
+        "replace_top": f"Keep the same person and bottom wear, but replace only the top/shirt/blouse with: {prompt}",
+        "replace_bottom": f"Keep the same person and top wear, but replace only the pants/skirt/bottom with: {prompt}",
+        "add_accessory": f"Keep the entire outfit the same, but add this accessory: {prompt}",
+        "change_shoes": f"Keep the entire outfit the same, but change the shoes to: {prompt}"
+    }
+    
+    full_prompt = edit_prompts.get(edit_type, prompt)
+    
+    try:
+        generated_image = await generate_image_with_gemini(full_prompt, [user_image])
+        
+        return {
+            "success": True,
+            "generated_image": f"data:image/png;base64,{generated_image}",
+            "edit_type": edit_type
+        }
+    except Exception as e:
+        logger.error(f"Outfit edit failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- STYLIST CHAT ENDPOINTS ---
+
+@api_router.post("/stylist/chat", response_model=StylistChatResponse)
+async def chat_with_stylist_endpoint(request: StylistChatRequest):
+    """Chat with the AI fashion stylist"""
+    context_parts = []
+    if request.occasion:
+        context_parts.append(f"Occasion: {request.occasion}")
+    if request.weather:
+        context_parts.append(f"Weather: {request.weather}")
+    if request.location:
+        context_parts.append(f"Location: {request.location}")
+    if request.user_context:
+        context_parts.append(request.user_context)
+    
+    context = ". ".join(context_parts)
+    
+    messages = [{"role": msg.role, "content": msg.content} for msg in request.messages]
+    
+    try:
+        response = await chat_with_stylist(messages, context)
+        
+        # Extract suggestions if any
+        suggestions = []
+        if "suggest" in response.lower() or "recommend" in response.lower():
+            suggestions = ["View outfit suggestions", "Save this advice", "Generate try-on"]
+        
+        return StylistChatResponse(response=response, suggestions=suggestions)
+    except Exception as e:
+        logger.error(f"Stylist chat failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- WARDROBE ENDPOINTS ---
+
+@api_router.post("/wardrobe/add", response_model=WardrobeItem)
+async def add_wardrobe_item(item: WardrobeItemCreate):
+    """Add an item to the wardrobe"""
+    wardrobe_item = WardrobeItem(
+        name=item.name,
+        category=item.category,
+        image=item.image,
+        color=item.color,
+        tags=item.tags
+    )
+    
+    doc = wardrobe_item.model_dump()
+    await db.wardrobe.insert_one(doc)
+    
+    return wardrobe_item
+
+@api_router.get("/wardrobe", response_model=List[WardrobeItem])
+async def get_wardrobe():
+    """Get all wardrobe items"""
+    items = await db.wardrobe.find({}, {"_id": 0}).to_list(100)
+    return items
+
+@api_router.delete("/wardrobe/{item_id}")
+async def delete_wardrobe_item(item_id: str):
+    """Delete a wardrobe item"""
+    result = await db.wardrobe.delete_one({"id": item_id})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return {"success": True}
+
+@api_router.post("/wardrobe/style")
+async def style_from_wardrobe(
+    occasion: str = Form(...),
+    mood: str = Form(default="casual"),
+    weather: str = Form(default="moderate")
+):
+    """Get outfit suggestions from existing wardrobe"""
+    # Get wardrobe items
+    items = await db.wardrobe.find({}, {"_id": 0}).to_list(100)
+    
+    if not items:
+        return {"suggestions": [], "message": "Your wardrobe is empty. Add some items first!"}
+    
+    # Create a summary of wardrobe for the AI
+    wardrobe_summary = []
+    for item in items:
+        wardrobe_summary.append(f"- {item['name']} ({item['category']}): {item.get('color', 'unknown color')}")
+    
+    prompt = f"""Based on the user's wardrobe:
+{chr(10).join(wardrobe_summary)}
+
+Create 3 outfit combinations for:
+- Occasion: {occasion}
+- Mood: {mood}
+- Weather: {weather}
+
+For each outfit, explain why the pieces work together and any styling tips."""
+
+    try:
+        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        
+        api_key = os.getenv("EMERGENT_LLM_KEY")
+        chat = LlmChat(api_key=api_key, session_id=str(uuid.uuid4()), system_message="You are a fashion stylist.")
+        chat.with_model("gemini", "gemini-2.5-flash")
+        
+        response = await chat.send_message(UserMessage(text=prompt))
+        
+        return {"suggestions": response, "wardrobe_items_count": len(items)}
+    except Exception as e:
+        logger.error(f"Wardrobe styling failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- STEAL THE LOOK ENDPOINTS ---
+
+@api_router.post("/steal-look")
+async def steal_the_look(request: StealLookRequest):
+    """Recreate a celebrity/inspiration look on the user"""
+    logger.info("Processing steal the look request")
+    
+    prompt = f"""Analyze the outfit in the first image (celebrity/inspiration photo) and recreate a similar style on the person in the second image (user photo).
+
+Budget preference: {request.budget or 'any budget'}
+Style focus: {request.style_focus or 'complete look'}
+
+Requirements:
+- Capture the essence and style of the inspiration outfit
+- Adapt it to suit the user's body type and features
+- Make it look natural and well-fitted
+- Include similar accessories and styling
+- The result should be a photorealistic fashion image"""
+
+    try:
+        generated_image = await generate_image_with_gemini(prompt, [request.celebrity_image, request.user_image])
+        
+        # Also analyze for product suggestions
+        products = await analyze_image_for_products(request.celebrity_image)
+        
+        return {
+            "success": True,
+            "generated_image": f"data:image/png;base64,{generated_image}",
+            "product_suggestions": products
+        }
+    except Exception as e:
+        logger.error(f"Steal the look failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- PRODUCT SEARCH ENDPOINTS ---
+
+@api_router.post("/products/find-similar")
+async def find_similar_products(request: ProductSearchRequest):
+    """Find similar products to items in the image"""
+    try:
+        products = await analyze_image_for_products(request.image, request.category)
+        return {"products": products}
+    except Exception as e:
+        logger.error(f"Product search failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- LOCATION SMART STYLING ---
+
+@api_router.post("/smart-style")
+async def location_smart_styling(
+    user_image: str = Form(...),
+    location: str = Form(...),
+    weather: str = Form(...),
+    event_type: str = Form(...)
+):
+    """Generate outfit based on location, weather, and event"""
+    logger.info(f"Smart styling for {location}, {weather}, {event_type}")
+    
+    prompt = f"""Create a stylish, weather-appropriate outfit for the person in this image.
+
+Location: {location}
+Current Weather: {weather}
+Event/Occasion: {event_type}
+
+Requirements:
+- Outfit must be appropriate for the weather conditions
+- Style should match the location's fashion culture
+- Suitable for the specific event/occasion
+- Include appropriate footwear and accessories
+- Keep the person's features exactly the same, only change the outfit"""
+
+    try:
+        generated_image = await generate_image_with_gemini(prompt, [user_image])
+        
+        return {
+            "success": True,
+            "generated_image": f"data:image/png;base64,{generated_image}",
+            "styling_context": {
+                "location": location,
+                "weather": weather,
+                "event": event_type
+            }
+        }
+    except Exception as e:
+        logger.error(f"Smart styling failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- HISTORY ENDPOINTS ---
+
+@api_router.get("/history/tryons")
+async def get_tryon_history():
+    """Get history of try-ons"""
+    tryons = await db.tryons.find({}, {"_id": 0}).sort("created_at", -1).to_list(50)
+    return {"tryons": tryons}
 
 # Include the router in the main app
 app.include_router(api_router)
@@ -76,13 +568,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
