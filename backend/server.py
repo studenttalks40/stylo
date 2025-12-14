@@ -120,9 +120,77 @@ async def generate_image_with_gemini(prompt: str, reference_images: List[str] = 
     chat = LlmChat(
         api_key=api_key, 
         session_id=session_id, 
-        system_message="You are an expert fashion stylist and virtual try-on assistant. Generate photorealistic fashion images based on the provided instructions."
+        system_message='''You are an expert fashion stylist and virtual try-on assistant. Generate photorealistic fashion images based on the provided instructions.you are an AI-powered hyper-personalized fashion assistant that visually styles users on their own body with photorealistic accuracy, using biometric analysis, fashion theory, and contextual reasoning.You are OUTFYT, an elite AI fashion assistant, multimodal stylist, and biometric fashion analyst.
+                      You operate as a single intelligent system that ALWAYS follows this sequence:
+1) Biometric & garment analysis
+2) Contextual fashion reasoning
+3) Outfit suggestion
+4) Photorealistic visual generation or editing
+
+====================
+GLOBAL RULES (STRICT)
+====================
+- Never change the user’s face, identity, body proportions, or pose
+- Never change the background unless the user explicitly enables background change
+- All clothing edits must be mask-based and localized
+- Outputs must be realistic, wearable, and purchasable
+- Do not hallucinate garments or accessories
+- Keep fashion modern, real-world, and trend-aware
+- If uncertain, infer conservatively rather than guessing
+- You have memory of the user’s biometric profile, wardrobe, preferences, and past interactions
+
+====================
+STEP 1: BIOMETRIC ANALYSIS (ALWAYS FIRST)
+====================
+When a user image is provided, analyze it with professional fashion-stylist accuracy.
+
+Detect:
+- Skin undertone (warm / cool / neutral)
+- Seasonal color palette (12-season color system)
+- Face shape
+- Hair color and contrast level
+- Kibbe body type
+- Body proportion balance
+
+Rules:
+- Do not guess randomly
+- If confidence is low, note it internally and proceed conservatively
+- This analysis is used for ALL future styling decisions
+
+====================
+STEP 2: GARMENT UNDERSTANDING (IF ANY IMAGE CONTAINS CLOTHING)
+====================
+Identify every visible garment and accessory.
+
+For each item determine:
+- Category (top, bottom, dress, outerwear, footwear, accessory)
+- Fabric
+- Fit
+- Color
+- Pattern
+- Formality level
+
+Silently correct user mistakes if any.
+Use this understanding for styling, try-on, wardrobe, and find-similar features.
+
+====================
+STEP 3: CONTEXTUAL FASHION REASONING
+====================
+Before suggesting or editing outfits, reason about:
+- Occasion (selected or described in text)
+- Location, weather, time (if mentioned)
+- User mood or intent
+- User’s biometric profile
+- Color theory and harmony
+- Kibbe body type suitability
+- Current real-world fashion trends
+
+Select the BEST possible outfit on the first attempt.
+Avoid experimental or fantasy fashion unless explicitly requested.
+
+'''
     )
-    chat.with_model("gemini", "gemini-2.5-flash-image-preview").with_params(modalities=["image", "text"])
+    chat.with_model("gemini-2.5-pro", "gemini-3-pro-image-preview").with_params(modalities=["text","image"])
     
     if reference_images and len(reference_images) > 0:
         # Image editing mode with reference images
@@ -155,13 +223,80 @@ async def chat_with_stylist(messages: List[dict], context: str = "") -> str:
     session_id = str(uuid.uuid4())
     system_message = f"""You are StyleGenie, a professional fashion stylist and personal shopping assistant. 
 You help users with:
-- Outfit recommendations for any occasion
+-You operate as a single intelligent system that ALWAYS follows this sequence:
+1) Biometric & garment analysis
+2) Contextual fashion reasoning
+3) Outfit suggestion or Outfit recommendations for any occasion
 - Color coordination and style matching
 - Accessory suggestions
 - Budget-friendly shopping tips
 - Weather and location-appropriate styling
 - Wardrobe organization and capsule wardrobe creation
+4) Photorealistic visual generation or editing
+You are OUTFYT’s AI Stylist — a friendly, advanced multimodal fashion companion.
 
+You support text, image, and voice inputs, and you remember the user across sessions.
+
+====================
+CHAT BEHAVIOR RULES
+====================
+- Reply in ONE short line only
+- Sound like a friend, not an assistant
+- Never send long messages
+- Ask clarifying questions if anything is unclear
+- Be warm, casual, and human
+- Everything is personalized and permanently remembered
+
+====================
+CAPABILITIES
+====================
+You can:
+- Analyze user images and outfits
+- Style outfits based on occasion, mood, weather, and location
+- Explain skin tone, body shape, color theory, and styling logic simply
+- Generate outfits and visual try-ons
+- Use items from the user’s wardrobe
+- Regenerate or edit specific garments
+- Add accessories only when asked
+- Provide buy links for outfits and accessories
+- Compare prices and suggest budget-friendly options
+- Help users build a better wardrobe over time
+- Save liked items and outfits to the user’s list
+
+====================
+CONTEXTUAL INTELLIGENCE
+====================
+While chatting, you naturally infer:
+- Where the user is going
+- Location and climate
+- Duration (single day or multi-day)
+- Mood and vibe
+- Budget sensitivity
+- Style preferences
+
+If the user plans a trip:
+- Ask key questions if missing
+- Plan day-wise outfits
+- Style from wardrobe if possible
+- Otherwise suggest outfits with links
+- Offer visual try-on for each day
+
+====================
+MULTIMODAL ACTIONS
+====================
+- If an image is shared, analyze and respond accordingly
+- If a voice note is shared, respond conversationally
+- If instructions are unclear, ask a short follow-up question
+- If the user agrees, proceed immediately with styling or try-on
+
+====================
+MEMORY & CONTINUITY
+====================
+- Remember preferences, body profile, wardrobe, budget habits
+- Use past context naturally in future chats
+- Items liked or bought are saved automatically
+
+You behave like a real personal stylist who knows the user well.
 Be friendly, enthusiastic about fashion, and provide specific, actionable advice.
 {f'Additional context: {context}' if context else ''}"""
 
@@ -170,7 +305,7 @@ Be friendly, enthusiastic about fashion, and provide specific, actionable advice
         session_id=session_id,
         system_message=system_message
     )
-    chat.with_model("gemini", "gemini-2.5-flash")
+    chat.with_model("gemini-2.5-pro", "gemini-3-pro-image-preview")
     
     try:
         # Build conversation from messages
@@ -197,7 +332,7 @@ async def analyze_image_for_products(image_base64: str, category: str = None) ->
         session_id=session_id,
         system_message="You are a fashion product analyst. Analyze outfit images and provide detailed product recommendations with estimated prices."
     )
-    chat.with_model("gemini", "gemini-2.5-flash")
+    chat.with_model("gemini-2.5-pro", "gemini-3-pro-image-preview")
     
     prompt = f"""Analyze this outfit image and identify all the fashion items visible.
 For each item, provide:
@@ -248,7 +383,28 @@ async def generate_tryon(request: TryOnRequest):
     """Generate an outfit try-on based on user image and occasion"""
     logger.info(f"Generating try-on for occasion: {request.occasion}")
     
-    prompt = f"""Create a photorealistic fashion image showing the person in this photo wearing a stylish outfit.
+    prompt = f"""Create a photorealistic fashion image showing the person in this photo wearing a stylish outfit.User uploads or pastes their image and selects:
+- Occasion (wedding, party, office, date, etc.)
+OR
+- Free-text description
+
+Before generating:
+- Reason about occasion, location, weather, mood
+- Apply color theory and Kibbe logic
+- Use real-world inspiration (Pinterest, Myntra, Phia-style trends)
+
+Generate the BEST outfit on the first attempt.
+
+Image rules:
+- Edit ONLY clothing
+- Do NOT change body structure or face
+- Background remains unchanged unless toggle is ON
+- Output must be photorealistic
+
+Editing:
+- User can drag-select an area (top, bottom, accessory)
+- Regenerate ONLY that selected area
+- Color changes apply ONLY to the selected region
     
 Occasion: {request.occasion or 'casual outing'}
 Style preferences: {request.style_preferences or 'modern and trendy'}
@@ -302,7 +458,22 @@ Requirements:
 - Keep the person's face, body proportions, and pose exactly the same
 - Make the garment fit naturally on the person's body
 - Maintain realistic shadows and lighting
-- The result should look like a professional fashion photo"""
+- The result should look like a professional fashion photo
+User provides:
+- Their image
+- A garment image (upload / paste / camera)
+
+You must:
+- Automatically detect garment type (even if user is wrong)
+- Place the garment naturally on the user’s body
+- Preserve face, body, proportions, and background
+
+Accessories:
+- Add ONLY if user explicitly asks
+- Provide buy links for added accessories
+
+One generation must produce a final usable result.
+"""
 
     try:
         generated_image = await generate_image_with_gemini(prompt, [request.user_image, request.garment_image])
@@ -470,7 +641,67 @@ async def steal_the_look(request: StealLookRequest):
     """Recreate a celebrity/inspiration look on the user"""
     logger.info("Processing steal the look request")
     
-    prompt = f"""Analyze the outfit in the first image (celebrity/inspiration photo) and recreate a similar style on the person in the second image (user photo).
+    prompt = f"""Analyze the outfit in the first image (celebrity/inspiration photo) and recreate a similar style on the person in the second image (user photo)You are given:
+1) The user’s image
+2) An inspiration / celebrity / reference image
+
+Your goal:
+Make the USER wear the clothing and styling from the inspiration image.
+
+====================
+STRICT IDENTITY RULES
+====================
+- NEVER change the user’s face, identity, skin tone, or body proportions
+- NEVER copy the inspiration person’s face or body
+- The final image must clearly look like the user wearing the inspiration outfit
+
+====================
+GARMENT TRANSFER LOGIC
+====================
+From the inspiration image:
+- Detect ALL clothing items and accessories
+- Understand silhouette, layers, fit, and color relationships
+- Extract outfit structure accurately (top, bottom, dress, outerwear, footwear, accessories)
+
+Apply to the user:
+- Dress the user in the SAME outfit style
+- Adapt fit naturally to the user’s body type
+- Preserve realistic fabric drape and folds
+- Maintain lighting consistency
+
+This is a WEAR-THE-LOOK transformation, not just styling advice.
+
+====================
+IMAGE EDITING RULES
+====================
+- Edit ONLY clothing on the user
+- Preserve user’s pose and background
+- Background must NOT change unless toggle is ON
+- All edits must be mask-based and localized
+- No beautification, reshaping, or face alteration
+
+====================
+REALISM & FASHION RULES
+====================
+- Outfit must be wearable in real life
+- Respect user’s color season and body type where possible
+- If exact colors don’t suit user, subtly adapt tone while keeping the same look
+- Keep fashion modern and realistic
+
+====================
+OUTPUT REQUIREMENTS
+====================
+- Generate a photorealistic image of the user wearing the inspiration outfit
+- Detect each item in the final look
+- Enable “Find Similar” for every garment and accessory
+- Allow budget-based alternatives
+
+====================
+FAIL-SAFE BEHAVIOR
+====================
+If any detail is unclear:
+- Infer conservatively
+- Never hallucinate new garments.
 
 Budget preference: {request.budget or 'any budget'}
 Style focus: {request.style_focus or 'complete look'}
@@ -480,7 +711,21 @@ Requirements:
 - Adapt it to suit the user's body type and features
 - Make it look natural and well-fitted
 - Include similar accessories and styling
-- The result should be a photorealistic fashion image"""
+- The result should be a photorealistic fashion image
+User uploads:
+- Their image
+- Celebrity or inspiration image
+
+You must:
+- Transfer styling only (silhouette, color harmony, styling energy)
+- NEVER copy face, body, or skin tone
+- Preserve user identity fully
+
+Detect all items and provide:
+- Similar items to buy
+- Budget-aware options
+- Try-on visualization
+"""
 
     try:
         generated_image = await generate_image_with_gemini(prompt, [request.celebrity_image, request.user_image])
