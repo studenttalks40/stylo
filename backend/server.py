@@ -1,4 +1,5 @@
-from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -6,12 +7,15 @@ from motor.motor_asyncio import AsyncIOMotorClient
 import os
 import logging
 from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List, Optional
+from pydantic import BaseModel, Field, EmailStr
+from typing import List, Optional, Dict, Any
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import base64
-import asyncio
+import hashlib
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+import httpx
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -19,10 +23,10 @@ load_dotenv(ROOT_DIR / '.env')
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[os.environ.get('DB_NAME', 'stylo_ai')]
 
 # Create the main app
-app = FastAPI()
+app = FastAPI(title="Stylo AI - Fashion Assistant")
 
 # Create a router with the /api prefix
 api_router = APIRouter(prefix="/api")
@@ -35,24 +39,57 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # =====================
+# AUTH CONFIGURATION
+# =====================
+
+SECRET_KEY = os.getenv("JWT_SECRET_KEY", "stylo-ai-secret-key-change-in-production-2024")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 days
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+security = HTTPBearer()
+
+# =====================
 # PYDANTIC MODELS
 # =====================
 
+# Auth Models
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str
+    name: str
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class UserResponse(BaseModel):
+    id: str
+    email: str
+    name: str
+    created_at: str
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserResponse
+
+# Fashion Models
 class TryOnRequest(BaseModel):
-    user_image: str  # base64 encoded image
+    user_image: str
     prompt: str
     occasion: Optional[str] = None
     style_preferences: Optional[str] = None
 
 class TryOnResponse(BaseModel):
     id: str
-    generated_image: str  # base64 encoded image
+    generated_image: str
     prompt_used: str
     created_at: str
 
 class GarmentTryOnRequest(BaseModel):
-    user_image: str  # base64 encoded user image
-    garment_image: str  # base64 encoded garment image
+    user_image: str
+    garment_image: str
     prompt: str
     garment_type: Optional[str] = "clothing"
 
@@ -74,10 +111,11 @@ class StylistChatResponse(BaseModel):
 class WardrobeItem(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     name: str
-    category: str  # top, bottom, dress, shoes, accessory
-    image: str  # base64 encoded
+    category: str
+    image: str
     color: Optional[str] = None
     tags: Optional[List[str]] = []
+    ai_analysis: Optional[Dict[str, Any]] = None
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 class WardrobeItemCreate(BaseModel):
@@ -88,28 +126,85 @@ class WardrobeItemCreate(BaseModel):
     tags: Optional[List[str]] = []
 
 class StealLookRequest(BaseModel):
-    celebrity_image: str  # base64 encoded
-    user_image: str  # base64 encoded
+    celebrity_image: str
+    user_image: str
     budget: Optional[str] = None
     style_focus: Optional[str] = None
 
-class ProductSearchRequest(BaseModel):
-    image: str  # base64 encoded of generated outfit
-    category: Optional[str] = None
+class FindSimilarRequest(BaseModel):
+    image: str
+    item_description: Optional[str] = None
 
-class ProductResult(BaseModel):
-    name: str
-    description: str
-    estimated_price: str
-    style_match: str
-    shopping_tip: str
+class WardrobeStyleRequest(BaseModel):
+    occasion: str
+    mood: Optional[str] = "casual"
+    weather: Optional[str] = "moderate"
+    specific_request: Optional[str] = None
+
+class OutfitSuggestion(BaseModel):
+    outfit_name: str
+    items: List[Dict[str, str]]
+    styling_tips: str
+    why_it_works: str
+    can_try_on: bool = True
+
+class WardrobeOutfitRequest(BaseModel):
+    user_image: str
+    item_ids: List[str]
+    prompt: Optional[str] = None
 
 # =====================
-# UTILITY FUNCTIONS
+# AUTH UTILITIES
+# =====================
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+def get_password_hash(password: str) -> str:
+    return pwd_context.hash(password)
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.now(timezone.utc) + expires_delta
+    else:
+        expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        token = credentials.credentials
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id: str = payload.get("sub")
+        if user_id is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+    
+    user = await db.users.find_one({"id": user_id})
+    if user is None:
+        raise credentials_exception
+    return user
+
+async def get_optional_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    try:
+        return await get_current_user(credentials)
+    except:
+        return None
+
+# =====================
+# AI UTILITIES
 # =====================
 
 async def generate_image_with_gemini(prompt: str, reference_images: List[str] = None) -> str:
-    """Generate or edit images using Google Nano Banana (Gemini)"""
+    """Generate or edit images using Google Gemini"""
     from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
     
     api_key = os.getenv("EMERGENT_LLM_KEY")
@@ -120,91 +215,20 @@ async def generate_image_with_gemini(prompt: str, reference_images: List[str] = 
     chat = LlmChat(
         api_key=api_key, 
         session_id=session_id, 
-        system_message='''You are an expert fashion stylist and virtual try-on assistant. Generate photorealistic fashion images based on the provided instructions.you are an AI-powered hyper-personalized fashion assistant that visually styles users on their own body with photorealistic accuracy, using biometric analysis, fashion theory, and contextual reasoning.You are OUTFYT, an elite AI fashion assistant, multimodal stylist, and biometric fashion analyst.
-                      You operate as a single intelligent system that ALWAYS follows this sequence:
-1) Biometric & garment analysis
-2) Contextual fashion reasoning
-3) Outfit suggestion
-4) Photorealistic visual generation or editing
-
-====================
-GLOBAL RULES (STRICT)
-====================
-- Never change the user’s face, identity, body proportions, or pose
-- Never change the background unless the user explicitly enables background change
-- All clothing edits must be mask-based and localized
-- Outputs must be realistic, wearable, and purchasable
-- Do not hallucinate garments or accessories
-- Keep fashion modern, real-world, and trend-aware
-- If uncertain, infer conservatively rather than guessing
-- You have memory of the user’s biometric profile, wardrobe, preferences, and past interactions
-
-====================
-STEP 1: BIOMETRIC ANALYSIS (ALWAYS FIRST)
-====================
-When a user image is provided, analyze it with professional fashion-stylist accuracy.
-
-Detect:
-- Skin undertone (warm / cool / neutral)
-- Seasonal color palette (12-season color system)
-- Face shape
-- Hair color and contrast level
-- Kibbe body type
-- Body proportion balance
-
-Rules:
-- Do not guess randomly
-- If confidence is low, note it internally and proceed conservatively
-- This analysis is used for ALL future styling decisions
-
-====================
-STEP 2: GARMENT UNDERSTANDING (IF ANY IMAGE CONTAINS CLOTHING)
-====================
-Identify every visible garment and accessory.
-
-For each item determine:
-- Category (top, bottom, dress, outerwear, footwear, accessory)
-- Fabric
-- Fit
-- Color
-- Pattern
-- Formality level
-
-Silently correct user mistakes if any.
-Use this understanding for styling, try-on, wardrobe, and find-similar features.
-
-====================
-STEP 3: CONTEXTUAL FASHION REASONING
-====================
-Before suggesting or editing outfits, reason about:
-- Occasion (selected or described in text)
-- Location, weather, time (if mentioned)
-- User mood or intent
-- User’s biometric profile
-- Color theory and harmony
-- Kibbe body type suitability
-- Current real-world fashion trends
-
-Select the BEST possible outfit on the first attempt.
-Avoid experimental or fantasy fashion unless explicitly requested.
-
-'''
+        system_message="You are an expert fashion stylist and virtual try-on assistant. Generate photorealistic fashion images based on the provided instructions."
     )
-    chat.with_model("gemini-2.5-pro", "gemini-3-pro-image-preview").with_params(modalities=["text","image"])
+    chat.with_model("gemini", "gemini-2.5-flash-image-preview").with_params(modalities=["image", "text"])
     
     if reference_images and len(reference_images) > 0:
-        # Image editing mode with reference images
         image_contents = [ImageContent(img) for img in reference_images]
         msg = UserMessage(text=prompt, file_contents=image_contents)
     else:
-        # Text-to-image generation mode
         msg = UserMessage(text=prompt)
     
     try:
         text, images = await chat.send_message_multimodal_response(msg)
         
         if images and len(images) > 0:
-            # Return the first generated image as base64
             return images[0]['data']
         else:
             raise HTTPException(status_code=500, detail="No image generated")
@@ -212,157 +236,327 @@ Avoid experimental or fantasy fashion unless explicitly requested.
         logger.error(f"Error generating image: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Image generation failed: {str(e)}")
 
-async def chat_with_stylist(messages: List[dict], context: str = "") -> str:
-    """Chat with AI stylist using Gemini"""
+async def analyze_wardrobe_item(image_base64: str, user_provided_info: dict) -> dict:
+    """Analyze a wardrobe item image with AI to identify details"""
+    from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
+    
+    api_key = os.getenv("EMERGENT_LLM_KEY")
+    if not api_key:
+        return user_provided_info
+    
+    session_id = str(uuid.uuid4())
+    chat = LlmChat(
+        api_key=api_key,
+        session_id=session_id,
+        system_message="You are a fashion expert who analyzes clothing items. Provide accurate, detailed analysis."
+    )
+    chat.with_model("gemini", "gemini-2.5-flash")
+    
+    prompt = f"""Analyze this clothing item image carefully. The user described it as:
+- Name: {user_provided_info.get('name', 'Unknown')}
+- Category: {user_provided_info.get('category', 'Unknown')}
+- Color: {user_provided_info.get('color', 'Not specified')}
+
+Please provide your expert analysis in this exact JSON format:
+{{
+    "actual_category": "top/bottom/dress/outerwear/shoes/accessory",
+    "actual_color": "primary color",
+    "secondary_colors": ["list", "of", "other", "colors"],
+    "style": "casual/formal/sporty/bohemian/streetwear/classic/etc",
+    "material_guess": "cotton/denim/silk/leather/etc",
+    "pattern": "solid/striped/floral/checkered/graphic/etc",
+    "season": "summer/winter/spring/fall/all-season",
+    "occasions": ["list", "of", "suitable", "occasions"],
+    "pairs_well_with": ["types of items this goes well with"],
+    "description": "brief description of the item"
+}}
+
+Be accurate even if it differs from user's description. Only respond with the JSON, nothing else."""
+
+    try:
+        msg = UserMessage(text=prompt, file_contents=[ImageContent(image_base64)])
+        response = await chat.send_message(msg)
+        
+        # Try to parse JSON from response
+        import json
+        try:
+            # Clean up response - remove markdown code blocks if present
+            clean_response = response.strip()
+            if clean_response.startswith("```"):
+                clean_response = clean_response.split("```")[1]
+                if clean_response.startswith("json"):
+                    clean_response = clean_response[4:]
+            clean_response = clean_response.strip()
+            
+            analysis = json.loads(clean_response)
+            return analysis
+        except:
+            return {"description": response, "user_provided": user_provided_info}
+    except Exception as e:
+        logger.error(f"Error analyzing item: {str(e)}")
+        return user_provided_info
+
+async def generate_wardrobe_outfit_suggestions(wardrobe_items: List[dict], occasion: str, mood: str = "casual", weather: str = "moderate", specific_request: str = None) -> List[dict]:
+    """Generate outfit suggestions from user's wardrobe"""
     from emergentintegrations.llm.chat import LlmChat, UserMessage
     
     api_key = os.getenv("EMERGENT_LLM_KEY")
     if not api_key:
         raise HTTPException(status_code=500, detail="API key not configured")
     
+    # Build wardrobe summary
+    wardrobe_summary = []
+    for item in wardrobe_items:
+        ai_info = item.get('ai_analysis', {})
+        summary = f"- ID: {item['id']}, Name: {item['name']}, Category: {ai_info.get('actual_category', item['category'])}, "
+        summary += f"Color: {ai_info.get('actual_color', item.get('color', 'unknown'))}, "
+        summary += f"Style: {ai_info.get('style', 'unknown')}, "
+        summary += f"Occasions: {', '.join(ai_info.get('occasions', []))}"
+        if ai_info.get('pairs_well_with'):
+            summary += f", Pairs with: {', '.join(ai_info.get('pairs_well_with', []))}"
+        wardrobe_summary.append(summary)
+    
     session_id = str(uuid.uuid4())
-    system_message = f"""You are StyleGenie, a professional fashion stylist and personal shopping assistant. 
+    chat = LlmChat(
+        api_key=api_key,
+        session_id=session_id,
+        system_message="""You are Stylo AI, an expert personal stylist. Your job is to create perfect outfit combinations from the user's existing wardrobe. 
+Be creative, suggest combinations the user might not have thought of. 
+Always provide practical, wearable outfits.
+If the wardrobe is limited, still provide the best possible suggestions with what's available."""
+    )
+    chat.with_model("gemini", "gemini-2.5-flash")
+    
+    prompt = f"""Based on the user's wardrobe items below, create outfit suggestions for:
+- Occasion: {occasion}
+- Mood/Style: {mood}
+- Weather: {weather}
+{f'- Specific request: {specific_request}' if specific_request else ''}
+
+USER'S WARDROBE:
+{chr(10).join(wardrobe_summary)}
+
+Please provide 2-3 outfit combinations in this exact JSON format:
+{{
+    "outfits": [
+        {{
+            "outfit_name": "Creative name for the outfit",
+            "item_ids": ["id1", "id2", "id3"],
+            "items_description": [
+                {{"id": "id1", "name": "Item name", "role": "How to wear it"}},
+                {{"id": "id2", "name": "Item name", "role": "How to wear it"}}
+            ],
+            "styling_tips": "How to style this outfit, accessories to add, etc.",
+            "why_it_works": "Why these pieces work together for this occasion",
+            "confidence": "high/medium/low - how confident you are this outfit works"
+        }}
+    ],
+    "missing_pieces": ["Items they might want to add to their wardrobe for better options"],
+    "general_advice": "Overall styling advice for this occasion"
+}}
+
+If you cannot create a perfect outfit, still suggest the best possible combination and explain what's missing.
+Only respond with the JSON, nothing else."""
+
+    try:
+        msg = UserMessage(text=prompt)
+        response = await chat.send_message(msg)
+        
+        import json
+        try:
+            clean_response = response.strip()
+            if clean_response.startswith("```"):
+                clean_response = clean_response.split("```")[1]
+                if clean_response.startswith("json"):
+                    clean_response = clean_response[4:]
+            clean_response = clean_response.strip()
+            
+            result = json.loads(clean_response)
+            return result
+        except:
+            return {"outfits": [], "error": response, "general_advice": "Could not parse outfit suggestions"}
+    except Exception as e:
+        logger.error(f"Error generating outfits: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+async def chat_with_stylist(messages: List[dict], context: str = "", wardrobe_items: List[dict] = None) -> str:
+    """Chat with AI stylist"""
+    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    
+    api_key = os.getenv("EMERGENT_LLM_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="API key not configured")
+    
+    wardrobe_context = ""
+    if wardrobe_items:
+        wardrobe_summary = []
+        for item in wardrobe_items:
+            ai_info = item.get('ai_analysis', {})
+            wardrobe_summary.append(f"- {item['name']} ({ai_info.get('actual_category', item['category'])}): {ai_info.get('actual_color', item.get('color', 'unknown'))} {ai_info.get('style', '')}")
+        wardrobe_context = f"\n\nUser's Wardrobe:\n" + "\n".join(wardrobe_summary)
+    
+    session_id = str(uuid.uuid4())
+    system_message = f"""You are Stylo AI, a professional fashion stylist and personal shopping assistant. 
 You help users with:
--You operate as a single intelligent system that ALWAYS follows this sequence:
-1) Biometric & garment analysis
-2) Contextual fashion reasoning
-3) Outfit suggestion or Outfit recommendations for any occasion
+- Outfit recommendations for any occasion
 - Color coordination and style matching
 - Accessory suggestions
 - Budget-friendly shopping tips
-- Weather and location-appropriate styling
-- Wardrobe organization and capsule wardrobe creation
-4) Photorealistic visual generation or editing
-You are OUTFYT’s AI Stylist — a friendly, advanced multimodal fashion companion.
+- Wardrobe organization
 
-You support text, image, and voice inputs, and you remember the user across sessions.
-
-====================
-CHAT BEHAVIOR RULES
-====================
-- Reply in ONE short line only
-- Sound like a friend, not an assistant
-- Never send long messages
-- Ask clarifying questions if anything is unclear
-- Be warm, casual, and human
-- Everything is personalized and permanently remembered
-
-====================
-CAPABILITIES
-====================
-You can:
-- Analyze user images and outfits
-- Style outfits based on occasion, mood, weather, and location
-- Explain skin tone, body shape, color theory, and styling logic simply
-- Generate outfits and visual try-ons
-- Use items from the user’s wardrobe
-- Regenerate or edit specific garments
-- Add accessories only when asked
-- Provide buy links for outfits and accessories
-- Compare prices and suggest budget-friendly options
-- Help users build a better wardrobe over time
-- Save liked items and outfits to the user’s list
-
-====================
-CONTEXTUAL INTELLIGENCE
-====================
-While chatting, you naturally infer:
-- Where the user is going
-- Location and climate
-- Duration (single day or multi-day)
-- Mood and vibe
-- Budget sensitivity
-- Style preferences
-
-If the user plans a trip:
-- Ask key questions if missing
-- Plan day-wise outfits
-- Style from wardrobe if possible
-- Otherwise suggest outfits with links
-- Offer visual try-on for each day
-
-====================
-MULTIMODAL ACTIONS
-====================
-- If an image is shared, analyze and respond accordingly
-- If a voice note is shared, respond conversationally
-- If instructions are unclear, ask a short follow-up question
-- If the user agrees, proceed immediately with styling or try-on
-
-====================
-MEMORY & CONTINUITY
-====================
-- Remember preferences, body profile, wardrobe, budget habits
-- Use past context naturally in future chats
-- Items liked or bought are saved automatically
-
-You behave like a real personal stylist who knows the user well.
 Be friendly, enthusiastic about fashion, and provide specific, actionable advice.
-{f'Additional context: {context}' if context else ''}"""
+{f'Additional context: {context}' if context else ''}
+{wardrobe_context}"""
 
     chat = LlmChat(
         api_key=api_key,
         session_id=session_id,
         system_message=system_message
     )
-    chat.with_model("gemini-2.5-pro", "gemini-3-pro-image-preview")
+    chat.with_model("gemini", "gemini-2.5-flash")
     
     try:
-        # Build conversation from messages
         conversation_text = "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
         msg = UserMessage(text=conversation_text)
-        
         response = await chat.send_message(msg)
         return response
     except Exception as e:
         logger.error(f"Error in stylist chat: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
 
-async def analyze_image_for_products(image_base64: str, category: str = None) -> List[dict]:
-    """Analyze an outfit image and suggest similar products"""
+async def search_similar_products(image_base64: str, item_description: str = None) -> List[dict]:
+    """Analyze image and search for similar products"""
     from emergentintegrations.llm.chat import LlmChat, UserMessage, ImageContent
     
     api_key = os.getenv("EMERGENT_LLM_KEY")
     if not api_key:
         raise HTTPException(status_code=500, detail="API key not configured")
     
+    # First, analyze the image to get search keywords
     session_id = str(uuid.uuid4())
     chat = LlmChat(
         api_key=api_key,
         session_id=session_id,
-        system_message="You are a fashion product analyst. Analyze outfit images and provide detailed product recommendations with estimated prices."
+        system_message="You are a fashion expert. Analyze clothing items and provide detailed search keywords."
     )
-    chat.with_model("gemini-2.5-pro", "gemini-3-pro-image-preview")
+    chat.with_model("gemini", "gemini-2.5-flash")
     
-    prompt = f"""Analyze this outfit image and identify all the fashion items visible.
-For each item, provide:
-1. Item name and description
-2. Estimated price range (budget, mid-range, luxury)
-3. Style characteristics
-4. Shopping tips for finding similar items
+    analyze_prompt = f"""Analyze this fashion item image and provide search keywords to find similar products online.
+{f'User description: {item_description}' if item_description else ''}
 
-{f'Focus on: {category}' if category else 'Identify all visible fashion items.'}
+Respond in this exact JSON format:
+{{
+    "item_type": "specific type of clothing/accessory",
+    "color": "color description",
+    "style": "style description",
+    "material": "material if visible",
+    "brand_style": "luxury/mid-range/budget",
+    "search_queries": [
+        "best search query for Google Shopping",
+        "alternative search query 1",
+        "alternative search query 2"
+    ],
+    "description": "detailed description of the item"
+}}
 
-Format your response as a structured list."""
+Only respond with JSON, nothing else."""
 
     try:
-        msg = UserMessage(text=prompt, file_contents=[ImageContent(image_base64)])
+        msg = UserMessage(text=analyze_prompt, file_contents=[ImageContent(image_base64)])
         response = await chat.send_message(msg)
         
-        # Parse the response into product suggestions
-        products = [
-            {
-                "name": "Analyzed Fashion Item",
-                "description": response[:500] if len(response) > 500 else response,
-                "estimated_price": "Varies by brand",
-                "style_match": "High",
-                "shopping_tip": "Look for similar styles at major retailers"
+        import json
+        try:
+            clean_response = response.strip()
+            if clean_response.startswith("```"):
+                clean_response = clean_response.split("```")[1]
+                if clean_response.startswith("json"):
+                    clean_response = clean_response[4:]
+            clean_response = clean_response.strip()
+            analysis = json.loads(clean_response)
+        except:
+            analysis = {
+                "search_queries": [item_description or "fashion clothing"],
+                "description": response
             }
-        ]
-        return products
+        
+        # Now search for similar products using the keywords
+        search_queries = analysis.get("search_queries", [item_description or "fashion clothing"])
+        
+        products = []
+        
+        # Generate product suggestions based on analysis
+        product_prompt = f"""Based on this fashion item analysis:
+{json.dumps(analysis, indent=2)}
+
+Generate 6 realistic product suggestions that would be similar to this item. Include a mix of price ranges.
+
+Respond in this exact JSON format:
+{{
+    "products": [
+        {{
+            "name": "Product name",
+            "brand": "Brand name",
+            "price": "$XX.XX",
+            "price_range": "budget/mid-range/luxury",
+            "description": "Brief description",
+            "where_to_buy": "Store or website name",
+            "search_url": "https://www.google.com/search?q=ENCODED_SEARCH_QUERY&tbm=shop",
+            "match_score": "95%",
+            "why_similar": "Why this is a good match"
+        }}
+    ]
+}}
+
+Make the search_url a real Google Shopping search URL with properly encoded query.
+Only respond with JSON, nothing else."""
+
+        chat2 = LlmChat(
+            api_key=api_key,
+            session_id=str(uuid.uuid4()),
+            system_message="You are a fashion shopping expert."
+        )
+        chat2.with_model("gemini", "gemini-2.5-flash")
+        
+        product_response = await chat2.send_message(UserMessage(text=product_prompt))
+        
+        try:
+            clean_product = product_response.strip()
+            if clean_product.startswith("```"):
+                clean_product = clean_product.split("```")[1]
+                if clean_product.startswith("json"):
+                    clean_product = clean_product[4:]
+            clean_product = clean_product.strip()
+            product_data = json.loads(clean_product)
+            products = product_data.get("products", [])
+        except:
+            # Fallback products
+            import urllib.parse
+            query = search_queries[0] if search_queries else "fashion clothing"
+            encoded_query = urllib.parse.quote(query)
+            products = [
+                {
+                    "name": f"Similar {analysis.get('item_type', 'Item')}",
+                    "brand": "Various Brands",
+                    "price": "Check store",
+                    "price_range": "various",
+                    "description": analysis.get("description", "Similar fashion item"),
+                    "where_to_buy": "Google Shopping",
+                    "search_url": f"https://www.google.com/search?q={encoded_query}&tbm=shop",
+                    "match_score": "N/A",
+                    "why_similar": "Based on visual analysis"
+                }
+            ]
+        
+        return {
+            "analysis": analysis,
+            "products": products,
+            "search_queries": search_queries
+        }
+        
     except Exception as e:
-        logger.error(f"Error analyzing image: {str(e)}")
-        return []
+        logger.error(f"Error searching similar products: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 # =====================
 # API ENDPOINTS
@@ -370,41 +564,83 @@ Format your response as a structured list."""
 
 @api_router.get("/")
 async def root():
-    return {"message": "StyleGenie Fashion Assistant API"}
+    return {"message": "Stylo AI - Fashion Assistant API"}
 
 @api_router.get("/health")
 async def health_check():
     return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
 
+# --- AUTH ENDPOINTS ---
+
+@api_router.post("/auth/signup", response_model=TokenResponse)
+async def signup(user: UserCreate):
+    """Register a new user"""
+    # Check if user exists
+    existing_user = await db.users.find_one({"email": user.email.lower()})
+    if existing_user:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Create user
+    user_id = str(uuid.uuid4())
+    user_doc = {
+        "id": user_id,
+        "email": user.email.lower(),
+        "name": user.name,
+        "hashed_password": get_password_hash(user.password),
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.users.insert_one(user_doc)
+    
+    # Create token
+    access_token = create_access_token(data={"sub": user_id})
+    
+    return TokenResponse(
+        access_token=access_token,
+        user=UserResponse(
+            id=user_id,
+            email=user_doc["email"],
+            name=user_doc["name"],
+            created_at=user_doc["created_at"]
+        )
+    )
+
+@api_router.post("/auth/login", response_model=TokenResponse)
+async def login(user: UserLogin):
+    """Login user"""
+    db_user = await db.users.find_one({"email": user.email.lower()})
+    if not db_user or not verify_password(user.password, db_user["hashed_password"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    
+    access_token = create_access_token(data={"sub": db_user["id"]})
+    
+    return TokenResponse(
+        access_token=access_token,
+        user=UserResponse(
+            id=db_user["id"],
+            email=db_user["email"],
+            name=db_user["name"],
+            created_at=db_user["created_at"]
+        )
+    )
+
+@api_router.get("/auth/me", response_model=UserResponse)
+async def get_me(current_user: dict = Depends(get_current_user)):
+    """Get current user info"""
+    return UserResponse(
+        id=current_user["id"],
+        email=current_user["email"],
+        name=current_user["name"],
+        created_at=current_user["created_at"]
+    )
+
 # --- TRY-ON ENDPOINTS ---
 
 @api_router.post("/tryon/generate", response_model=TryOnResponse)
 async def generate_tryon(request: TryOnRequest):
-    """Generate an outfit try-on based on user image and occasion"""
+    """Generate an outfit try-on"""
     logger.info(f"Generating try-on for occasion: {request.occasion}")
     
-    prompt = f"""Create a photorealistic fashion image showing the person in this photo wearing a stylish outfit.User uploads or pastes their image and selects:
-- Occasion (wedding, party, office, date, etc.)
-OR
-- Free-text description
-
-Before generating:
-- Reason about occasion, location, weather, mood
-- Apply color theory and Kibbe logic
-- Use real-world inspiration (Pinterest, Myntra, Phia-style trends)
-
-Generate the BEST outfit on the first attempt.
-
-Image rules:
-- Edit ONLY clothing
-- Do NOT change body structure or face
-- Background remains unchanged unless toggle is ON
-- Output must be photorealistic
-
-Editing:
-- User can drag-select an area (top, bottom, accessory)
-- Regenerate ONLY that selected area
-- Color changes apply ONLY to the selected region
+    prompt = f"""Create a photorealistic fashion image showing the person in this photo wearing a stylish outfit.
     
 Occasion: {request.occasion or 'casual outing'}
 Style preferences: {request.style_preferences or 'modern and trendy'}
@@ -422,11 +658,9 @@ Keep the person's face, body shape, and skin tone exactly the same. Only change 
     try:
         generated_image = await generate_image_with_gemini(prompt, [request.user_image])
         
-        # Save to database
         tryon_id = str(uuid.uuid4())
         tryon_doc = {
             "id": tryon_id,
-            "user_image": request.user_image[:100] + "...",  # Store reference only
             "generated_image": generated_image,
             "prompt": request.prompt,
             "occasion": request.occasion,
@@ -446,7 +680,7 @@ Keep the person's face, body shape, and skin tone exactly the same. Only change 
 
 @api_router.post("/tryon/garment", response_model=TryOnResponse)
 async def try_on_garment(request: GarmentTryOnRequest):
-    """Try on a specific garment from user's gallery"""
+    """Try on a specific garment"""
     logger.info(f"Trying on garment type: {request.garment_type}")
     
     prompt = f"""Place the clothing item from the second image onto the person in the first image.
@@ -458,22 +692,7 @@ Requirements:
 - Keep the person's face, body proportions, and pose exactly the same
 - Make the garment fit naturally on the person's body
 - Maintain realistic shadows and lighting
-- The result should look like a professional fashion photo
-User provides:
-- Their image
-- A garment image (upload / paste / camera)
-
-You must:
-- Automatically detect garment type (even if user is wrong)
-- Place the garment naturally on the user’s body
-- Preserve face, body, proportions, and background
-
-Accessories:
-- Add ONLY if user explicitly asks
-- Provide buy links for added accessories
-
-One generation must produce a final usable result.
-"""
+- The result should look like a professional fashion photo"""
 
     try:
         generated_image = await generate_image_with_gemini(prompt, [request.user_image, request.garment_image])
@@ -498,34 +717,51 @@ One generation must produce a final usable result.
         logger.error(f"Garment try-on failed: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@api_router.post("/tryon/edit")
-async def edit_outfit_piece(
-    user_image: str = Form(...),
-    edit_type: str = Form(...),  # "replace_top", "replace_bottom", "add_accessory"
-    prompt: str = Form(...)
-):
-    """Edit a specific piece of the outfit"""
-    logger.info(f"Editing outfit: {edit_type}")
+@api_router.post("/tryon/wardrobe-outfit")
+async def try_on_wardrobe_outfit(request: WardrobeOutfitRequest):
+    """Try on an outfit combination from wardrobe"""
+    logger.info(f"Trying on wardrobe outfit with {len(request.item_ids)} items")
     
-    edit_prompts = {
-        "replace_top": f"Keep the same person and bottom wear, but replace only the top/shirt/blouse with: {prompt}",
-        "replace_bottom": f"Keep the same person and top wear, but replace only the pants/skirt/bottom with: {prompt}",
-        "add_accessory": f"Keep the entire outfit the same, but add this accessory: {prompt}",
-        "change_shoes": f"Keep the entire outfit the same, but change the shoes to: {prompt}"
-    }
+    # Get the wardrobe items
+    items = await db.wardrobe.find({"id": {"$in": request.item_ids}}, {"_id": 0}).to_list(10)
     
-    full_prompt = edit_prompts.get(edit_type, prompt)
+    if not items:
+        raise HTTPException(status_code=404, detail="Wardrobe items not found")
     
+    # Build prompt with item descriptions
+    items_description = []
+    item_images = [request.user_image]
+    
+    for item in items:
+        ai_info = item.get('ai_analysis', {})
+        desc = f"{item['name']} ({ai_info.get('actual_category', item['category'])}): {ai_info.get('actual_color', item.get('color', ''))}"
+        items_description.append(desc)
+        item_images.append(item['image'])
+    
+    prompt = f"""Create a photorealistic image of the person in the first image wearing the outfit combination from their wardrobe.
+
+The outfit consists of:
+{chr(10).join(f'- {desc}' for desc in items_description)}
+
+{f'Additional request: {request.prompt}' if request.prompt else ''}
+
+Requirements:
+- Keep the person's face, body proportions, and pose exactly the same
+- Combine all the wardrobe items into a cohesive outfit
+- Make each garment fit naturally
+- Maintain realistic shadows and lighting
+- Style the outfit to look polished and put-together"""
+
     try:
-        generated_image = await generate_image_with_gemini(full_prompt, [user_image])
+        generated_image = await generate_image_with_gemini(prompt, item_images[:4])  # Limit to 4 images
         
         return {
             "success": True,
             "generated_image": f"data:image/png;base64,{generated_image}",
-            "edit_type": edit_type
+            "items_used": items_description
         }
     except Exception as e:
-        logger.error(f"Outfit edit failed: {str(e)}")
+        logger.error(f"Wardrobe outfit try-on failed: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # --- STYLIST CHAT ENDPOINTS ---
@@ -544,13 +780,14 @@ async def chat_with_stylist_endpoint(request: StylistChatRequest):
         context_parts.append(request.user_context)
     
     context = ". ".join(context_parts)
-    
     messages = [{"role": msg.role, "content": msg.content} for msg in request.messages]
     
+    # Get user's wardrobe if available
+    wardrobe_items = await db.wardrobe.find({}, {"_id": 0}).to_list(50)
+    
     try:
-        response = await chat_with_stylist(messages, context)
+        response = await chat_with_stylist(messages, context, wardrobe_items)
         
-        # Extract suggestions if any
         suggestions = []
         if "suggest" in response.lower() or "recommend" in response.lower():
             suggestions = ["View outfit suggestions", "Save this advice", "Generate try-on"]
@@ -564,13 +801,22 @@ async def chat_with_stylist_endpoint(request: StylistChatRequest):
 
 @api_router.post("/wardrobe/add", response_model=WardrobeItem)
 async def add_wardrobe_item(item: WardrobeItemCreate):
-    """Add an item to the wardrobe"""
+    """Add an item to the wardrobe with AI analysis"""
+    
+    # Analyze the item with AI
+    ai_analysis = await analyze_wardrobe_item(item.image, {
+        "name": item.name,
+        "category": item.category,
+        "color": item.color
+    })
+    
     wardrobe_item = WardrobeItem(
         name=item.name,
         category=item.category,
         image=item.image,
         color=item.color,
-        tags=item.tags
+        tags=item.tags,
+        ai_analysis=ai_analysis
     )
     
     doc = wardrobe_item.model_dump()
@@ -593,46 +839,38 @@ async def delete_wardrobe_item(item_id: str):
     return {"success": True}
 
 @api_router.post("/wardrobe/style")
-async def style_from_wardrobe(
-    occasion: str = Form(...),
-    mood: str = Form(default="casual"),
-    weather: str = Form(default="moderate")
-):
-    """Get outfit suggestions from existing wardrobe"""
-    # Get wardrobe items
+async def style_from_wardrobe(request: WardrobeStyleRequest):
+    """Get AI outfit suggestions from existing wardrobe"""
     items = await db.wardrobe.find({}, {"_id": 0}).to_list(100)
     
     if not items:
-        return {"suggestions": [], "message": "Your wardrobe is empty. Add some items first!"}
+        return {
+            "outfits": [],
+            "message": "Your wardrobe is empty. Add some items first!",
+            "missing_pieces": ["tops", "bottoms", "shoes"],
+            "general_advice": "Start building your wardrobe by adding photos of your clothes."
+        }
     
-    # Create a summary of wardrobe for the AI
-    wardrobe_summary = []
-    for item in items:
-        wardrobe_summary.append(f"- {item['name']} ({item['category']}): {item.get('color', 'unknown color')}")
-    
-    prompt = f"""Based on the user's wardrobe:
-{chr(10).join(wardrobe_summary)}
-
-Create 3 outfit combinations for:
-- Occasion: {occasion}
-- Mood: {mood}
-- Weather: {weather}
-
-For each outfit, explain why the pieces work together and any styling tips."""
-
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
-        
-        api_key = os.getenv("EMERGENT_LLM_KEY")
-        chat = LlmChat(api_key=api_key, session_id=str(uuid.uuid4()), system_message="You are a fashion stylist.")
-        chat.with_model("gemini", "gemini-2.5-flash")
-        
-        response = await chat.send_message(UserMessage(text=prompt))
-        
-        return {"suggestions": response, "wardrobe_items_count": len(items)}
+        result = await generate_wardrobe_outfit_suggestions(
+            items, 
+            request.occasion,
+            request.mood,
+            request.weather,
+            request.specific_request
+        )
+        return result
     except Exception as e:
         logger.error(f"Wardrobe styling failed: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.get("/wardrobe/{item_id}")
+async def get_wardrobe_item(item_id: str):
+    """Get a specific wardrobe item"""
+    item = await db.wardrobe.find_one({"id": item_id}, {"_id": 0})
+    if not item:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return item
 
 # --- STEAL THE LOOK ENDPOINTS ---
 
@@ -641,67 +879,7 @@ async def steal_the_look(request: StealLookRequest):
     """Recreate a celebrity/inspiration look on the user"""
     logger.info("Processing steal the look request")
     
-    prompt = f"""Analyze the outfit in the first image (celebrity/inspiration photo) and recreate a similar style on the person in the second image (user photo)You are given:
-1) The user’s image
-2) An inspiration / celebrity / reference image
-
-Your goal:
-Make the USER wear the clothing and styling from the inspiration image.
-
-====================
-STRICT IDENTITY RULES
-====================
-- NEVER change the user’s face, identity, skin tone, or body proportions
-- NEVER copy the inspiration person’s face or body
-- The final image must clearly look like the user wearing the inspiration outfit
-
-====================
-GARMENT TRANSFER LOGIC
-====================
-From the inspiration image:
-- Detect ALL clothing items and accessories
-- Understand silhouette, layers, fit, and color relationships
-- Extract outfit structure accurately (top, bottom, dress, outerwear, footwear, accessories)
-
-Apply to the user:
-- Dress the user in the SAME outfit style
-- Adapt fit naturally to the user’s body type
-- Preserve realistic fabric drape and folds
-- Maintain lighting consistency
-
-This is a WEAR-THE-LOOK transformation, not just styling advice.
-
-====================
-IMAGE EDITING RULES
-====================
-- Edit ONLY clothing on the user
-- Preserve user’s pose and background
-- Background must NOT change unless toggle is ON
-- All edits must be mask-based and localized
-- No beautification, reshaping, or face alteration
-
-====================
-REALISM & FASHION RULES
-====================
-- Outfit must be wearable in real life
-- Respect user’s color season and body type where possible
-- If exact colors don’t suit user, subtly adapt tone while keeping the same look
-- Keep fashion modern and realistic
-
-====================
-OUTPUT REQUIREMENTS
-====================
-- Generate a photorealistic image of the user wearing the inspiration outfit
-- Detect each item in the final look
-- Enable “Find Similar” for every garment and accessory
-- Allow budget-based alternatives
-
-====================
-FAIL-SAFE BEHAVIOR
-====================
-If any detail is unclear:
-- Infer conservatively
-- Never hallucinate new garments.
+    prompt = f"""Analyze the outfit in the first image (celebrity/inspiration photo) and recreate a similar style on the person in the second image (user photo).
 
 Budget preference: {request.budget or 'any budget'}
 Style focus: {request.style_focus or 'complete look'}
@@ -711,88 +889,29 @@ Requirements:
 - Adapt it to suit the user's body type and features
 - Make it look natural and well-fitted
 - Include similar accessories and styling
-- The result should be a photorealistic fashion image
-User uploads:
-- Their image
-- Celebrity or inspiration image
-
-You must:
-- Transfer styling only (silhouette, color harmony, styling energy)
-- NEVER copy face, body, or skin tone
-- Preserve user identity fully
-
-Detect all items and provide:
-- Similar items to buy
-- Budget-aware options
-- Try-on visualization
-"""
+- The result should be a photorealistic fashion image"""
 
     try:
         generated_image = await generate_image_with_gemini(prompt, [request.celebrity_image, request.user_image])
         
-        # Also analyze for product suggestions
-        products = await analyze_image_for_products(request.celebrity_image)
-        
         return {
             "success": True,
-            "generated_image": f"data:image/png;base64,{generated_image}",
-            "product_suggestions": products
+            "generated_image": f"data:image/png;base64,{generated_image}"
         }
     except Exception as e:
         logger.error(f"Steal the look failed: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
-# --- PRODUCT SEARCH ENDPOINTS ---
+# --- FIND SIMILAR PRODUCTS ---
 
 @api_router.post("/products/find-similar")
-async def find_similar_products(request: ProductSearchRequest):
-    """Find similar products to items in the image"""
+async def find_similar_products_endpoint(request: FindSimilarRequest):
+    """Find similar products to an item in the image"""
     try:
-        products = await analyze_image_for_products(request.image, request.category)
-        return {"products": products}
+        result = await search_similar_products(request.image, request.item_description)
+        return result
     except Exception as e:
-        logger.error(f"Product search failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-# --- LOCATION SMART STYLING ---
-
-@api_router.post("/smart-style")
-async def location_smart_styling(
-    user_image: str = Form(...),
-    location: str = Form(...),
-    weather: str = Form(...),
-    event_type: str = Form(...)
-):
-    """Generate outfit based on location, weather, and event"""
-    logger.info(f"Smart styling for {location}, {weather}, {event_type}")
-    
-    prompt = f"""Create a stylish, weather-appropriate outfit for the person in this image.
-
-Location: {location}
-Current Weather: {weather}
-Event/Occasion: {event_type}
-
-Requirements:
-- Outfit must be appropriate for the weather conditions
-- Style should match the location's fashion culture
-- Suitable for the specific event/occasion
-- Include appropriate footwear and accessories
-- Keep the person's features exactly the same, only change the outfit"""
-
-    try:
-        generated_image = await generate_image_with_gemini(prompt, [user_image])
-        
-        return {
-            "success": True,
-            "generated_image": f"data:image/png;base64,{generated_image}",
-            "styling_context": {
-                "location": location,
-                "weather": weather,
-                "event": event_type
-            }
-        }
-    except Exception as e:
-        logger.error(f"Smart styling failed: {str(e)}")
+        logger.error(f"Find similar failed: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # --- HISTORY ENDPOINTS ---
